@@ -60,8 +60,15 @@ variable "db_backup_retention_days" {
 # --- Credentials --------------------------------------------------------------
 # PROVISIONAL: confirm this approach with Haitham (Security) before merging.
 # No defaults on purpose. Supply at run time with TF_VAR_db_username and
-# TF_VAR_db_password. "sensitive" hides the values in CLI output only: they are
-# still stored in the Terraform state (and in any saved plan file).
+# TF_VAR_db_password.
+#
+# The password is sent through the write-only argument password_wo, so it is not
+# stored in the Terraform state. "ephemeral" also keeps it out of saved plan
+# files, so supply it again when applying a saved plan. To change the password,
+# supply the new value AND increment password_wo_version.
+#
+# The username is only "sensitive": hidden in CLI output, but still stored in the
+# state. Write-only arguments need Terraform 1.11 or later.
 
 variable "db_username" {
   description = "Master username for the database. No default; never commit it."
@@ -79,6 +86,7 @@ variable "db_password" {
   description = "Master password for the database. No default; never commit it."
   type        = string
   sensitive   = true
+  ephemeral   = true
   nullable    = false
 
   validation {
@@ -107,6 +115,7 @@ resource "aws_db_subnet_group" "main" {
 
 # --- Parameter group ----------------------------------------------------------
 # Refuses unencrypted client connections (the application must connect with TLS).
+# Client requirements are in docs/data-layer.md.
 
 resource "aws_db_parameter_group" "main" {
   name        = "${local.name_prefix}-mysql-params"
@@ -148,9 +157,10 @@ resource "aws_db_instance" "main" {
   storage_type      = "gp3"
   storage_encrypted = true
 
-  db_name  = var.db_name
-  username = var.db_username
-  password = var.db_password
+  db_name             = var.db_name
+  username            = var.db_username
+  password_wo         = var.db_password
+  password_wo_version = 1
 
   # Network: private only, reachable through the existing DB security group.
   db_subnet_group_name   = aws_db_subnet_group.main.name
