@@ -1,0 +1,398 @@
+# Security & Monitoring Layer
+
+Owner: **Haitham Mohamed** · Branch: `feat/security-monitoring`
+Files: `security.tf`, `monitoring.tf`, this document.
+
+This layer adds account-level auditing, secure log storage, alerting and an
+optional threat-detection path to the existing network, compute and data
+layers. It does **not** create a VPC, subnet, security group, load balancer,
+EC2 instance, IAM user, or database, and it does not change any rule owned by
+another member.
+
+---
+
+## 1. Security architecture overview
+
+```mermaid
+flowchart LR
+  subgraph Internet
+    user([Reviewer / demo client])
+  end
+
+  subgraph "AWS account 097908022344 (us-east-1)"
+    subgraph "Network layer (Mohamed)"
+      alb[ALB :80<br/>allowed_ingress_cidrs]
+      app["Private EC2 (ASG)<br/>:8080, no public IP<br/>IMDSv2 required"]
+      db[("RDS MySQL :3306<br/>private, TLS required")]
+    end
+
+    subgraph "Security layer (Haitham)"
+      ct[CloudTrail<br/>multi-region, validated]
+      logs[("S3 log bucket<br/>private, SSE-S3, versioned<br/>90-day lifecycle")]
+      gd[GuardDuty<br/>optional, off]
+      sh[Security Hub<br/>optional, off]
+    end
+
+    subgraph "Monitoring layer (Haitham)"
+      sns[[SNS topic<br/>alerts]]
+      alarms[5 CloudWatch alarms]
+      eb[2 EventBridge rules]
+      dash[CloudWatch dashboard]
+    end
+
+    user -->|HTTP 80| alb
+    alb --> app
+    app -->|3306 TLS| db
+    ct -->|PutObject| logs
+    ct --> gd
+    gd -.-> sh
+    alarms --> sns
+    eb --> sns
+    alb -.metrics.-> alarms
+    app -.metrics.-> alarms
+    db -.metrics.-> alarms
+    alarms -.-> dash
+  end
+
+  sns -->|email, optional| user
+```
+
+Traffic path is unchanged from the other layers: the ALB is the only public
+entry point, app instances stay private, and the database is reachable only
+from the app security group on 3306. This layer observes and audits that path;
+it does not open a new one.
+
+---
+
+## 2. IAM roles and policies created
+
+| Item | Created | Purpose |
+|---|---|---|
+| IAM users / access keys | **No** | Not needed. Nobody authenticates with static keys in this project. |
+| EC2 instance profile | **No** | Deliberately left to the Compute layer decision (see below). |
+| SNS topic policy | Yes | Lets only this account, CloudWatch alarms and EventBridge publish. |
+| S3 bucket policy | Yes | Denies non-TLS requests; lets CloudTrail and the VPC Flow Logs delivery service write, scoped to this account (and the trail ARN for CloudTrail). |
+| CloudTrail → CloudWatch Logs role | **No** | The trail delivers to S3 only, so no role is required. |
+
+**Least privilege for application workloads.** The app only serves HTTP on 8080
+and talks to MySQL; it needs no AWS API permissions. `compute.tf` already
+exposes `var.compute_instance_profile_name` (default `null`), and this layer
+does not set it, so no instance profile is attached. That is intentional: an
+instance profile alone would not give SSM access, because the private app
+subnets have no path to the SSM endpoints (`enable_nat_gateway = false`,
+`enable_interface_endpoints = false`).
+
+**If the team later approves SSM:** create one role with the AWS managed
+`AmazonSSMManagedInstanceCore` policy (nothing broader), pass its instance
+profile name through `compute_instance_profile_name`, and turn on either
+`enable_nat_gateway` or `enable_interface_endpoints` in `network.tf`. That is a
+three-way change (Network + Compute + Security) and must be agreed first.
+
+---
+
+## 3. EC2 security controls
+
+The Compute layer already implements the controls this layer would otherwise
+add. They are listed here so the review is explicit:
+
+| Control | Status | Where |
+|---|---|---|
+| No public IP | Implemented | `compute.tf` ASG in private app subnets |
+| No SSH port 22, no key pair | Implemented | ALB→app SG rule allows only 8080; launch template has no `key_name` |
+| IMDSv2 required | Implemented | `metadata_options { http_tokens = "required" }` |
+| Root volume encrypted | Implemented | `ebs { encrypted = true }` gp3 8 GiB |
+| Inbound only from the ALB SG | Implemented | `aws_vpc_security_group_ingress_rule.app_from_alb` |
+| Host-level logging to CloudWatch | **Not implemented** | Requires a CloudWatch agent and log ingestion cost; out of scope for now |
+
+Recommendation (future, not code in this branch): add the CloudWatch agent and
+ship `/var/log/messages` and the app's systemd journal to a log group with a
+7-day retention if the demo needs host logs. That is a paid ingestion feature.
+
+---
+
+## 4. RDS security controls
+
+Verified against `data.tf` (no changes made):
+
+- `publicly_accessible = false` and both private DB subnets only.
+- `vpc_security_group_ids = [aws_security_group.db.id]`; the DB SG allows 3306
+  from the app SG only.
+- `storage_encrypted = true` with the AWS managed key `aws/rds`.
+- `require_secure_transport = 1` in the parameter group, so plaintext MySQL
+  connections are refused.
+- Automated backups on (`db_backup_retention_days`, default 1), `multi_az = false`.
+- Password uses `password_wo` + an `ephemeral` variable, so it is not written to
+  state or to a saved plan file. No password appears in outputs, docs or code.
+
+One observation for Kareem/Samy: `var.db_username` is `sensitive` but not
+`ephemeral`, so the username is stored in state. Usernames are not secrets in
+the same way as passwords, but if the team wants the state to hold neither, the
+variable can also be marked `ephemeral` (it is only consumed at create time).
+
+Secrets Manager is **not** used (not approved: monthly secret cost plus per-API
+calls). Credentials stay in the operator's environment (`TF_VAR_db_username`,
+`TF_VAR_db_password`) as the Data layer documents.
+
+---
+
+## 5. CloudTrail configuration
+
+| Setting | Value | Why |
+|---|---|---|
+| Trails | 1 (`secure-aws-trail`) | One account trail; no duplicates |
+| Scope | Multi-region, includes global service events | An API call in any region is captured |
+| Events | Management events only | Free. Data events (S3 objects, Lambda) are billed per event and unnecessary here |
+| Log file validation | Enabled | Digest files make tampering detectable |
+| Delivery | S3 bucket `secure-aws-logs-<account-id>`, prefix `cloudtrail/` | Durable, cheap, queryable |
+| Encryption | SSE-S3 (`AES256`) | No KMS key cost (~1 USD/month); KMS is a documented future improvement |
+| Retention | S3 lifecycle expiry after `cloudtrail_log_retention_days` (default 90) | Matches CloudTrail's own 90-day event history; avoids unbounded storage |
+| CloudWatch Logs delivery | **Not enabled** | Ingestion is billed; alerts are done with free EventBridge rules instead |
+| Insights | **Not enabled** | Paid per analysed event |
+
+The bucket is private (public access block on all four flags), versioned,
+TLS-only by bucket policy, and its policy restricts writes to this account and
+this trail ARN.
+
+`enable_cloudtrail = true` by default: management events and one trail are free.
+Setting it to `false` removes only the trail; the bucket stays, because VPC Flow
+Logs (when approved) also deliver there.
+
+---
+
+## 6. GuardDuty configuration (optional, off by default)
+
+`enable_guardduty = false`.
+
+When enabled: one detector, `SIX_HOURS` finding publishing, analysing VPC Flow
+Logs, DNS logs and CloudTrail management events. It detects things like
+cryptocurrency mining, port scanning, credential use from unusual locations and
+communication with known malicious hosts.
+
+- **Why not on by default:** the 30-day trial ends and billing starts
+  (usage-based on analysed volume; roughly a few USD/month for an account this
+  small, but it is still a new recurring cost the Team Lead has not approved).
+- **What it creates:** one detector resource, no agents, no network changes.
+- **How to demo it:** enable it, use the GuardDuty sample findings generator
+  (Console → Settings → Generate sample findings), then show the findings list
+  and, if Security Hub is also on, the aggregated finding there.
+- **To stop the cost:** set the variable back to `false` and apply, or destroy
+  the detector.
+
+---
+
+## 7. Security Hub configuration (optional, off by default)
+
+`enable_security_hub = false`.
+
+When enabled: `aws_securityhub_account` with `enable_default_standards = false`.
+No standard (CIS, AWS Foundational, PCI) is subscribed, so the paid
+per-check/per-finding volume stays minimal; the account is ready to aggregate
+GuardDuty findings.
+
+- **Why not on by default:** after the 30-day trial it is billed per ingested
+  finding and per check. Subscribing standards multiplies that.
+- **What it creates:** the Security Hub account resource only.
+- **How to demo it:** enable it, show the Findings page with GuardDuty findings,
+  and show that no standards are subscribed (cost control).
+- **To stop the cost:** set the variable back to `false` and apply.
+
+---
+
+## 8. AWS Config and AWS WAF decisions
+
+### AWS Config — not implemented
+
+Excluded on purpose. It would require a configuration recorder, a delivery
+channel to S3, an IAM role and at least one rule; every recorded configuration
+item and every rule evaluation is billed. The project already demonstrates
+governance through least-privilege IAM, CloudTrail, budgets (Governance layer)
+and this monitoring set. Adding Config would raise recurring cost without
+adding a capability the demo needs. If the instructor explicitly asks for it, it
+should be a separate, time-boxed change with a cost note.
+
+### AWS WAF — not implemented
+
+Excluded on purpose:
+
+- A Web ACL costs about 5 USD/month plus ~1 USD per rule plus request charges.
+- The ALB is already restricted by `allowed_ingress_cidrs` (approved test IPs
+  only), and the app has no login form, upload or admin panel to protect.
+- Associating a Web ACL with `aws_lb.app` changes the public entry path and
+  needs Moaaz's and the Team Lead's approval.
+
+If WAF is requested later, the smallest sensible Web ACL is: AWS managed
+`AWSManagedRulesCommonRuleSet`, rate-based rule on the ALB, logging to the same
+log bucket, and a documented teardown step.
+
+### CloudFront — not implemented (design only)
+
+CloudFront in front of the ALB would give a global edge, TLS termination and
+WAF attachment, but it requires an ACM certificate in `us-east-1`, restricting
+the ALB SG to CloudFront origin IPs, and it changes the architecture the other
+layers already built. Recorded as a future improvement, not implemented.
+
+---
+
+## 9. CloudWatch monitoring and alarms
+
+Five alarms, each mapped to a failure mode:
+
+| Alarm | Metric | Threshold | Periods |
+|---|---|---|---|
+| `secure-aws-alb-unhealthy-hosts` | ALB `UnhealthyHostCount` (max) | ≥ 1 | 2 × 60 s |
+| `secure-aws-alb-target-5xx` | ALB `HTTPCode_Target_5XX_Count` (sum) | ≥ 5 | 1 × 300 s |
+| `secure-aws-app-cpu-high` | EC2 `CPUUtilization` (avg, ASG dimension) | > 80 % | 2 × 300 s |
+| `secure-aws-db-cpu-high` | RDS `CPUUtilization` (avg) | > 80 % | 2 × 300 s |
+| `secure-aws-db-storage-low` | RDS `FreeStorageSpace` (min) | < 2 GiB | 1 × 300 s |
+
+All alarms publish to `secure-aws-alerts` and send an OK notification when they
+recover. `treat_missing_data = "notBreaching"` avoids false alarms while the
+stack is not running. Thresholds are variables, so the demo can lower them
+temporarily (for example `-var asg_cpu_alarm_threshold=1`) to show a firing
+alarm, then raise them back.
+
+Deliberately **not** created: detailed (1-minute) EC2 monitoring, Performance
+Insights, Enhanced Monitoring, per-instance alarms, SLO/composite alarms.
+
+The dashboard `secure-aws-overview` has four widgets: ALB requests + target 5xx,
+ALB latency + unhealthy hosts, ASG CPU, and RDS CPU/connections/free storage.
+It is free (first three dashboards) and is the main visual for the demo.
+
+---
+
+## 10. Log retention configuration
+
+| Log | Destination | Retention |
+|---|---|---|
+| CloudTrail management events | S3 `secure-aws-logs-<account-id>/cloudtrail/` | `cloudtrail_log_retention_days` (default **90**), non-current versions 30 days |
+| VPC Flow Logs (optional, Network layer) | Same bucket at `AWSLogs/<account-id>/` | Same lifecycle rule, when `enable_flow_logs` is approved |
+| CloudWatch Logs | None created | No log group is created by this layer, so no ingestion charge |
+
+Bucket settings that back the retention policy: versioning on, abort incomplete
+multipart uploads after 7 days, SSE-S3, public access fully blocked.
+
+---
+
+## 11. Cost considerations
+
+Default configuration (all optional services off):
+
+| Resource | Pricing model | Estimated monthly cost |
+|---|---|---|
+| CloudTrail trail, management events | Free (one trail per account) | 0.00 USD |
+| S3 log bucket | ~0.023 USD/GB, a few MB of logs | < 0.01 USD |
+| S3 requests | pennies at demo volume | < 0.01 USD |
+| 5 CloudWatch alarms | 0.10 USD per alarm-month after 10 free | 0.00–0.50 USD |
+| CloudWatch dashboard | First 3 free | 0.00 USD |
+| SNS email notifications | 1,000 email notifications free/month | 0.00 USD |
+| EventBridge rules (2) | Free for AWS service events | 0.00 USD |
+| **Total (default)** | | **≈ 0.00–0.50 USD/month** |
+
+Optional, only with explicit approval:
+
+| Service | Approximate cost | Teardown |
+|---|---|---|
+| GuardDuty | Trial 30 days, then usage-based (few USD/month at this scale) | set `enable_guardduty=false` |
+| Security Hub | Trial 30 days, then per finding/check | set `enable_security_hub=false` |
+| VPC Flow Logs (Network layer) | S3 storage per GB | set `enable_flow_logs=false` |
+| AWS Config | per config item + rule evaluation | not implemented |
+| AWS WAF | ~5 USD/Web ACL + ~1 USD/rule + requests | not implemented |
+
+Everything here is destroyed by the normal `terraform destroy` of the stack;
+there is no separately managed resource outside Terraform.
+
+---
+
+## 12. Dependencies on Network, Compute and Data layers
+
+| This layer uses | From | How |
+|---|---|---|
+| `local.name_prefix` (`secure-aws`) | `network.tf` | Naming for every resource |
+| `data.aws_region.current` | `network.tf` | Trail/dashboard region, bucket policy |
+| `local.app_port` (8080) | `network.tf` | Alarm description only |
+| `aws_lb.app`, `aws_lb_target_group.app` | `compute.tf` | ALB alarm dimensions, dashboard |
+| `aws_autoscaling_group.app` | `compute.tf` | ASG CPU alarm dimension, dashboard |
+| `aws_db_instance.main` | `data.tf` | RDS alarm dimensions, dashboard |
+| `aws_vpc.main`, `aws_security_group.*` | `network.tf` | Read-only context; not modified |
+
+Dependency direction is one way: Network → Compute/Data → Security/Monitoring.
+No resource in this layer is required by the other layers, except the log
+bucket for the optional VPC Flow Logs.
+
+**Integration item for the Team Lead (Samy):** to turn on VPC Flow Logs,
+`network.tf` needs `var.flow_logs_bucket_arn = aws_s3_bucket.logs.arn`. Since
+`variables.tf` belongs to the Lead, the clean wiring is either a default in a
+local tfvars file, or adding an output for the bucket ARN and passing it with
+`-var`. The bucket policy in `security.tf` already allows
+`delivery.logs.amazonaws.com` to write under `AWSLogs/<account-id>/`, so no
+further security change is needed.
+
+---
+
+## 13. Demonstrating the controls in the AWS Console
+
+1. **CloudTrail** — CloudTrail → Trails → `secure-aws-trail`: status *Logging*,
+   multi-region *Yes*, log file validation *Yes*. Event history shows the
+   Terraform apply calls.
+2. **Log bucket** — S3 → `secure-aws-logs-<account-id>`: *Block all public
+   access* on, default encryption SSE-S3, versioning enabled, lifecycle rule
+   expiring objects after 90 days, objects under `cloudtrail/AWSLogs/...`.
+3. **Bucket policy** — Permissions → Bucket policy: show the TLS deny and the
+   CloudTrail statement scoped to this account and trail ARN.
+4. **Alarms** — CloudWatch → Alarms: five alarms in *OK*. Lower
+   `asg_cpu_alarm_threshold` to 1, apply, confirm the alarm and the email, then
+   restore the default.
+5. **Dashboard** — CloudWatch → Dashboards → `secure-aws-overview`: request
+   count, latency, CPU and database widgets with live data after browsing the ALB.
+6. **Root-usage detection** — sign in as root (or use an EventBridge test
+   event): the SNS topic receives the root sign-in event and the email arrives.
+7. **Trail-tampering detection** — stop the trail in the console; the
+   `cloudtrail-config-change` rule publishes to SNS. Start it again.
+8. **GuardDuty (if approved)** — enable the variable, apply, generate sample
+   findings, show them in GuardDuty and (optionally) Security Hub, then disable.
+9. **Private database** — RDS → `secure-aws-mysql`: *Publicly accessible: No*,
+   encryption enabled, and the DB SG shows 3306 from the app SG only.
+10. **No SSH** — EC2 → Security groups: the app SG has no port 22 rule; the
+    launch template shows IMDSv2 required and no key pair.
+
+---
+
+## 14. Intentionally disabled, and why
+
+| Feature | State | Reason |
+|---|---|---|
+| GuardDuty | off (`enable_guardduty=false`) | Recurring cost after trial; not approved |
+| Security Hub | off (`enable_security_hub=false`) | Recurring cost after trial; no standards subscribed |
+| AWS Config | not implemented | Per-item and per-rule charges; governance already covered |
+| AWS WAF | not implemented | ~5 USD/month + rules; ALB ingress already IP-restricted |
+| CloudFront | not implemented (design) | Changes architecture; needs ACM and SG changes |
+| CloudTrail data events | off | Billed per event; not needed for the demo |
+| CloudTrail → CloudWatch Logs | off | Ingestion billed; EventBridge covers the alerting need |
+| CloudTrail Insights | off | Paid per analysed event |
+| KMS customer managed key for logs | off | ~1 USD/month; SSE-S3 is sufficient here |
+| Detailed EC2 monitoring | off | 10× the metric cost; 5-minute metrics are enough |
+| Performance Insights / Enhanced Monitoring | off | Paid; the Data layer already keeps them off |
+| Host-level CloudWatch agent logs | off | Ingestion cost; listed as a future improvement |
+| Secrets Manager | off | Not approved; `password_wo` + ephemeral variable covers it |
+| IAM users / access keys | none | Static credentials are not needed |
+| SSM instance profile | none | No network path to SSM; needs a three-layer decision |
+
+---
+
+## Testing performed
+
+```bash
+terraform fmt -recursive      # clean, no files rewritten
+terraform init                # backend and provider already initialised
+terraform validate            # Success! The configuration is valid.
+terraform plan                # 110 to add, 0 to change, 0 to destroy
+```
+
+Optional path also planned successfully (`-var enable_guardduty=true
+-var enable_security_hub=true -var alarm_email=team@example.com`):
+113 to add, 0 to change, 0 to destroy.
+
+No `terraform apply` or `terraform destroy` was run. No credentials, state
+files, plan files or tfvars files are committed.
+
+Terraform `>= 1.10` (used: 1.15.9), AWS provider `~> 6.0` (locked: 6.71.0).
