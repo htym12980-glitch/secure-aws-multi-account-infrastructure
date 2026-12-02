@@ -33,7 +33,7 @@ flowchart LR
 
     subgraph "Security layer (Haitham)"
       ct[CloudTrail<br/>multi-region, validated]
-      logs[("S3 log bucket<br/>private, SSE-S3, versioned<br/>90-day lifecycle")]
+      logs[("S3 log bucket<br/>private, SSE-S3, versioned<br/>90+30-day lifecycle")]
       gd[GuardDuty<br/>optional, off]
       sh[Security Hub<br/>optional, off]
     end
@@ -151,7 +151,7 @@ calls). Credentials stay in the operator's environment (`TF_VAR_db_username`,
 | Log file validation | Enabled | Digest files make tampering detectable |
 | Delivery | S3 bucket `secure-aws-logs-<account-id>`, prefix `cloudtrail/` | Durable, cheap, queryable |
 | Encryption | SSE-S3 (`AES256`) | No KMS key cost (~1 USD/month); KMS is a documented future improvement. No S3 Bucket Key is configured because bucket keys only apply to SSE-KMS, not SSE-S3 |
-| Retention | S3 lifecycle expiry after `cloudtrail_log_retention_days` (default 90) | Matches CloudTrail's own 90-day event history; avoids unbounded storage |
+| Retention | Lifecycle expiry after `cloudtrail_log_retention_days` (default 90) plus 30 days for non-current versions | About 120 days of data; bounds storage without pretending to be an exact 90-day guarantee |
 | CloudWatch Logs delivery | **Not enabled** | Ingestion is billed; alerts are done with free EventBridge rules instead |
 | Insights | **Not enabled** | Paid per analysed event |
 
@@ -288,18 +288,34 @@ It is free (first three dashboards) and is the main visual for the demo.
 
 | Log | Destination | Retention |
 |---|---|---|
-| CloudTrail management events | S3 `secure-aws-logs-<account-id>/cloudtrail/` | `cloudtrail_log_retention_days` (default **90**), non-current versions 30 days |
+| CloudTrail management events | S3 `secure-aws-logs-<account-id>/cloudtrail/` | `cloudtrail_log_retention_days` (default **90**) for current versions, then 30 more days as non-current versions — data can remain for about **120 days** |
 | ALB access logs (optional) | Same bucket at `alb/AWSLogs/<account-id>/` | Same lifecycle rule, when `enable_alb_access_logs` is on |
 | VPC Flow Logs (optional, Network layer) | Same bucket at `AWSLogs/<account-id>/` | Same lifecycle rule, when `enable_flow_logs` is approved |
 | CloudWatch Logs | None created | No log group is created by this layer, so no ingestion charge |
+
+**Effective retention is about 120 days, not exactly 90.** The bucket is
+versioned, so expiring a current object only adds a delete marker; the data
+itself becomes a non-current version and is removed 30 days later by
+`noncurrent_version_expiration`. Total time before the bytes disappear is
+therefore `cloudtrail_log_retention_days + 30` (≈120 days by default). This is
+also why nothing here should be described as a hard 90-day guarantee.
+
+The lifecycle rule does **not** set `expired_object_delete_marker = true`, so
+delete markers created by expiration are not removed automatically. They are
+zero-byte markers, but they still count as objects in the bucket (and in the
+teardown step) until something deletes them. If the team wants strict 90-day
+retention and automatic delete-marker cleanup, the rule needs
+`expiration { expired_object_delete_marker = true }` and an aligned non-current
+expiry; that change is deliberately not made here.
 
 **ALB access logs** are wired in `compute.tf` (owner: Moaaz) as a
 `dynamic "access_logs"` block gated by `var.enable_alb_access_logs`, which is
 declared in `security.tf` and **defaults to `false`**. They record, for every
 request: client IP, request line, target, response status, backend and
-processing time. Delivery to S3 is free; the objects share the bucket's 90-day
-lifecycle. Without them the project has no HTTP-level audit trail — CloudTrail
-only records AWS API calls, not user requests. Turn them on for the demo with
+processing time. Delivery to S3 is free; the objects share the bucket's
+~120-day effective retention. Without them the project has no HTTP-level audit
+trail — CloudTrail only records AWS API calls, not user requests. Turn them on
+for the demo with
 `terraform apply -var enable_alb_access_logs=true`; the flag only adds the
 `access_logs` argument to the existing ALB, so no resource is created or
 destroyed.
@@ -386,8 +402,9 @@ normal plan.
      -var enable_cloudtrail=false
    ```
 3. **Wait for in-flight deliveries and confirm no writer is left.** CloudTrail
-   batches and delivers roughly every 5 minutes, so allow at least 10 minutes
-   after step 2, then compare the bucket before and after:
+   batches and delivers roughly every 5 minutes, but a few delayed batches can
+   trail behind, so wait **at least 30 minutes** after step 2. Record the newest
+   object and the total count first:
    ```bash
    BUCKET="secure-aws-logs-<account-id>"
 
@@ -395,9 +412,11 @@ normal plan.
    aws s3 ls "s3://$BUCKET" --recursive | sort | tail -n 1
    aws s3 ls "s3://$BUCKET" --recursive | wc -l
    ```
-   Run the same two commands again after the wait: the output must be identical
-   (no new key, no higher count, same newest `LastModified`). Also confirm the
-   writers are gone:
+   Then repeat those two commands **every 10 minutes** (at 10, 20 and 30
+   minutes). Every reading must be identical to the first one: no new key, no
+   higher count, same newest `LastModified`. Only empty the bucket once at least
+   three consecutive checks are unchanged and the 30 minutes have passed. Also
+   confirm the writers are gone:
    - `aws cloudtrail describe-trails --region us-east-1` no longer lists
      `secure-aws-trail`;
    - the ALB attribute is off:
@@ -443,9 +462,10 @@ normal plan.
 6. **Run `terraform destroy`** to remove the remaining resources (bucket, its
    policy and everything else in the stack).
 
-The lifecycle rule (90-day expiration, 30-day non-current expiry) only bounds
-storage growth; it does not make the bucket deletable on demand, so waiting for
-it is not a teardown procedure.
+The lifecycle rule (90-day expiration plus 30 days for non-current versions, so
+about 120 days in total, with delete markers left in place) only bounds storage
+growth; it does not make the bucket deletable on demand, so waiting for it is not
+a teardown procedure.
 
 If the Team Lead later approves `force_destroy = true` on `aws_s3_bucket.logs`,
 Terraform will empty all versions and delete markers automatically at destroy.
@@ -502,7 +522,8 @@ off by default because they are billed per GB.
    Terraform apply calls.
 2. **Log bucket** — S3 → `secure-aws-logs-<account-id>`: *Block all public
    access* on, default encryption SSE-S3, versioning enabled, lifecycle rule
-   expiring objects after 90 days, objects under `cloudtrail/AWSLogs/...`.
+   expiring current objects after 90 days and their non-current versions 30 days
+   later (≈120 days effective), objects under `cloudtrail/AWSLogs/...`.
 3. **ALB access logs** — first apply with `-var enable_alb_access_logs=true`
    (the default plan keeps them off), then open the bucket under
    `alb/AWSLogs/<account-id>/elasticloadbalancing/` after browsing the ALB: one
@@ -575,7 +596,7 @@ alone. This is the configuration used for the plan results in this document.
 | Security Hub | `enable_security_hub` | **off** | Trial, then per finding/check |
 | ALB access logs (`compute.tf`) | `enable_alb_access_logs` | **off** | S3 storage only |
 | VPC Flow Logs (`network.tf`) | `enable_flow_logs` | **off** | S3 storage per GB |
-| Log retention | `cloudtrail_log_retention_days` | **90** | — |
+| Log retention | `cloudtrail_log_retention_days` | **90** | About 120 days effective, because of versioning |
 | Terraform / AWS provider | — | `>= 1.11` / `~> 6.0` | — |
 
 So a plain `terraform plan`/`apply` with no `-var` flags turns on the audit
