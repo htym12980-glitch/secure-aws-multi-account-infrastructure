@@ -13,11 +13,13 @@
 # Reused from data.tf:
 #   aws_db_instance.main
 #
-# Cost position: CloudTrail management events, the S3 log bucket, and the
-# account-level defaults below are the only things on by default. GuardDuty and
-# Security Hub are behind variables that default to false because both start
-# billing after their trial period. AWS Config and AWS WAF are intentionally not
-# implemented; see docs/security-monitoring.md for the reasoning.
+# Cost position: on by default are CloudTrail management events (free), the S3
+# log bucket (pennies), and, from monitoring.tf, the five CloudWatch alarms, the
+# two EventBridge detection rules and the dashboard. GuardDuty and Security Hub
+# default to false because both start billing after their trial; ALB access logs
+# and VPC Flow Logs are also off by default. AWS Config and AWS WAF are
+# intentionally not implemented; see docs/security-monitoring.md for the
+# reasoning.
 
 # --- Security inputs ----------------------------------------------------------
 # Kept here, as compute.tf and data.tf do, so this branch changes only its own
@@ -114,11 +116,11 @@ resource "aws_s3_bucket_public_access_block" "logs" {
   restrict_public_buckets = true
 }
 
-# BucketOwnerPreferred, not BucketOwnerEnforced: CloudTrail, the VPC Flow Logs
-# delivery service and the ALB log delivery service still send the
-# bucket-owner-full-control ACL header, which the bucket policy below requires.
-# ACLs stay effectively unused because the bucket is private and only those
-# services can write.
+# BucketOwnerPreferred, not BucketOwnerEnforced: CloudTrail and the VPC Flow Logs
+# delivery service send the bucket-owner-full-control ACL header, which the
+# bucket policy requires; ALB log delivery also applies an ACL, so ACLs must stay
+# enabled for it. ACLs stay effectively unused because the bucket is private and
+# only those services can write.
 resource "aws_s3_bucket_ownership_controls" "logs" {
   bucket = aws_s3_bucket.logs.id
 
@@ -321,7 +323,9 @@ data "aws_iam_policy_document" "logs" {
   # rule. AWS documents aws:SourceArn (load balancer ARN pattern) for scoping
   # the ELB log delivery principal, so that is the condition used here; no
   # account condition is added because AWS does not document aws:SourceAccount
-  # for this delivery path.
+  # for this delivery path. The s3:x-amz-acl condition is also left out: the
+  # standard ALB logging policy does not require it, and requiring the header
+  # could block delivery.
   statement {
     sid    = "ElbAccessLogsWrite"
     effect = "Allow"
@@ -338,12 +342,6 @@ data "aws_iam_policy_document" "logs" {
       test     = "ArnLike"
       variable = "aws:SourceArn"
       values   = [local.elb_access_logs_source_arn]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "s3:x-amz-acl"
-      values   = ["bucket-owner-full-control"]
     }
   }
 }

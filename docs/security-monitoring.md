@@ -77,7 +77,7 @@ it does not open a new one.
 | IAM users / access keys | **No** | Not needed. Nobody authenticates with static keys in this project. |
 | EC2 instance profile | **No** | Deliberately left to the Compute layer decision (see below). |
 | SNS topic policy | Yes | Lets only this account, CloudWatch alarms and EventBridge publish. |
-| S3 bucket policy | Yes | Denies non-TLS requests; lets CloudTrail, the VPC Flow Logs delivery service and the ALB log delivery service write, scoped with `aws:SourceAccount`/`aws:SourceArn` (trail ARN for CloudTrail, the logs-service wildcard ARN for flow logs, the load balancer ARN pattern for ALB logs). |
+| S3 bucket policy | Yes | Denies non-TLS requests; lets CloudTrail, the VPC Flow Logs delivery service and the ALB log delivery service write. CloudTrail and flow-log statements use both `aws:SourceAccount` and `aws:SourceArn` (trail ARN and logs-service wildcard ARN); the ALB statement uses `aws:SourceArn` only (load balancer ARN pattern), because AWS does not document `aws:SourceAccount` for that delivery principal. |
 | CloudTrail → CloudWatch Logs role | **No** | The trail delivers to S3 only, so no role is required. |
 
 **Least privilege for application workloads.** The app only serves HTTP on 8080
@@ -410,8 +410,11 @@ off by default because they are billed per GB.
    gzipped file per ALB node, with client IP, request line, status code and
    target. Useful to show *who* called the app, which CloudTrail cannot answer.
 4. **Bucket policy** — Permissions → Bucket policy: show the TLS deny and the
-   three service statements (CloudTrail, ALB log delivery, VPC Flow Logs),
-   each scoped with `aws:SourceAccount`/`aws:SourceArn`.
+   three service statements (CloudTrail, ALB log delivery, VPC Flow Logs). The
+   CloudTrail statements use both `aws:SourceAccount` and `aws:SourceArn`
+   (the trail ARN); the flow-log statements use both (`aws:SourceAccount` plus
+   the logs-service wildcard ARN); the ALB statement uses only `aws:SourceArn`
+   (the load balancer ARN pattern) and no ACL condition.
 5. **Alarms** — CloudWatch → Alarms: five alarms in *OK*. Lower
    `asg_cpu_alarm_threshold` to 1, apply, confirm the alarm and the email, then
    restore the default. For the email, first confirm the SNS subscription
@@ -493,8 +496,10 @@ Run through this before the Team Lead applies the stack.
       and `aws cloudtrail get-trail-status --name <existing-trail>`.
       If one already does, do not add a second: the first trail is free, an
       additional trail recording the same events can be billed, and both write
-      duplicate objects. Either set `enable_cloudtrail=false` for this stack or
-      reuse the existing trail and only add the bucket policy it needs.
+      duplicate objects. Skipping creation is supported by setting
+      `enable_cloudtrail = false` for this stack; the log bucket and the rest of
+      the layer are unaffected. Reusing an existing trail with this layer's S3
+      bucket is **not** implemented in the code.
 - [ ] The S3 bucket name (`<name_prefix>-logs-<account-id>`) is still free and
       the bucket does not already contain data from another owner.
 - [ ] `TF_VAR_db_username` / `TF_VAR_db_password` are exported for the plan
