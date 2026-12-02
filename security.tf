@@ -52,6 +52,12 @@ variable "enable_security_hub" {
   default     = false
 }
 
+variable "enable_alb_access_logs" {
+  description = "Send ALB access logs to the shared audit bucket. Delivery is free and only S3 storage is billed, but it is off by default: compute.tf (owner: Moaaz) reads this flag, and it is enabled only for the demo or when HTTP-level auditing is required."
+  type        = bool
+  default     = false
+}
+
 # --- Shared identifiers -------------------------------------------------------
 # data.aws_region.current is declared once in network.tf and reused here.
 
@@ -70,6 +76,18 @@ locals {
   # Two prefixes in one bucket: CloudTrail under cloudtrail/, VPC Flow Logs
   # (network.tf, off by default) at the bucket root as AWSLogs/.
   cloudtrail_prefix = "cloudtrail"
+
+  # aws:SourceArn for the VPC Flow Logs delivery service. AWS documents this as
+  # the wildcard ARN of the logs service, not the VPC ARN: the S3 delivery
+  # request is made by delivery.logs.amazonaws.com and does not carry the flow
+  # log resource ARN, so a VPC-specific ARN would block delivery.
+  logs_service_arn = "arn:${data.aws_partition.current.partition}:logs:${data.aws_region.current.region}:${local.account_id}:*"
+
+  # aws:SourceArn for ALB access-log delivery: load balancers in this account
+  # and region. The name is a wildcard because referencing aws_lb.app here
+  # would make the bucket policy depend on the ALB, which already depends on
+  # this policy.
+  elb_access_logs_source_arn = "arn:${data.aws_partition.current.partition}:elasticloadbalancing:${data.aws_region.current.region}:${local.account_id}:loadbalancer/*"
 }
 
 # --- Log bucket ---------------------------------------------------------------
@@ -96,10 +114,11 @@ resource "aws_s3_bucket_public_access_block" "logs" {
   restrict_public_buckets = true
 }
 
-# BucketOwnerPreferred, not BucketOwnerEnforced: CloudTrail and the VPC Flow Logs
-# delivery service still send the bucket-owner-full-control ACL header, which the
-# bucket policy below requires. ACLs stay effectively unused because the bucket is
-# private and only those two services can write.
+# BucketOwnerPreferred, not BucketOwnerEnforced: CloudTrail, the VPC Flow Logs
+# delivery service and the ALB log delivery service still send the
+# bucket-owner-full-control ACL header, which the bucket policy below requires.
+# ACLs stay effectively unused because the bucket is private and only those
+# services can write.
 resource "aws_s3_bucket_ownership_controls" "logs" {
   bucket = aws_s3_bucket.logs.id
 
@@ -123,7 +142,9 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "logs" {
     apply_server_side_encryption_by_default {
       sse_algorithm = "AES256"
     }
-    bucket_key_enabled = true
+    # No bucket_key_enabled here: S3 Bucket Keys only apply to SSE-KMS. With
+    # SSE-S3 there is no KMS data key to reduce, so the attribute is invalid
+    # for this configuration.
   }
 }
 
@@ -236,7 +257,9 @@ data "aws_iam_policy_document" "logs" {
   }
 
   # Reserved for VPC Flow Logs (network.tf, var.enable_flow_logs). The delivery
-  # path is fixed at the bucket root, so it gets its own prefix.
+  # path is fixed at the bucket root, so it gets its own prefix. Together with
+  # aws:SourceAccount, aws:SourceArn is the wildcard ARN of the logs service as
+  # documented by AWS; it cannot name the VPC (see the comment in locals).
   statement {
     sid    = "FlowLogsAclCheck"
     effect = "Allow"
@@ -253,6 +276,12 @@ data "aws_iam_policy_document" "logs" {
       test     = "StringEquals"
       variable = "aws:SourceAccount"
       values   = [local.account_id]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = [local.logs_service_arn]
     }
   }
 
@@ -275,14 +304,24 @@ data "aws_iam_policy_document" "logs" {
     }
 
     condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = [local.logs_service_arn]
+    }
+
+    condition {
       test     = "StringEquals"
       variable = "s3:x-amz-acl"
       values   = ["bucket-owner-full-control"]
     }
   }
 
-  # ALB access logs (compute.tf). Delivery itself is free; only the S3 storage
-  # is billed, and it shares this bucket's lifecycle rule.
+  # ALB access logs (compute.tf, var.enable_alb_access_logs). Delivery itself is
+  # free; only the S3 storage is billed, and it shares this bucket's lifecycle
+  # rule. AWS documents aws:SourceArn (load balancer ARN pattern) for scoping
+  # the ELB log delivery principal, so that is the condition used here; no
+  # account condition is added because AWS does not document aws:SourceAccount
+  # for this delivery path.
   statement {
     sid    = "ElbAccessLogsWrite"
     effect = "Allow"
@@ -296,9 +335,9 @@ data "aws_iam_policy_document" "logs" {
     resources = ["${aws_s3_bucket.logs.arn}/alb/AWSLogs/${local.account_id}/*"]
 
     condition {
-      test     = "StringEquals"
-      variable = "aws:SourceAccount"
-      values   = [local.account_id]
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = [local.elb_access_logs_source_arn]
     }
 
     condition {

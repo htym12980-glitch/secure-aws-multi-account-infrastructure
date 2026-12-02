@@ -1,7 +1,12 @@
 # Security & Monitoring Layer
 
 Owner: **Haitham Mohamed** · Branch: `feat/security-monitoring`
-Files: `security.tf`, `monitoring.tf`, this document.
+Files: `security.tf`, `monitoring.tf`, this document. The only change outside
+these files is one variable-gated `access_logs` block in `compute.tf` (owner:
+Moaaz), documented in §10 and §12.
+
+Every toggle and its default value is listed in **§15 Default configuration**,
+and the pre-apply checks are in **§16 Deployment checklist**.
 
 This layer adds account-level auditing, secure log storage, alerting and an
 optional threat-detection path to the existing network, compute and data
@@ -44,7 +49,7 @@ flowchart LR
     alb --> app
     app -->|3306 TLS| db
     ct -->|PutObject| logs
-    alb -->|access logs| logs
+    alb -.->|access logs, optional| logs
     ct --> gd
     gd -.-> sh
     alarms --> sns
@@ -72,7 +77,7 @@ it does not open a new one.
 | IAM users / access keys | **No** | Not needed. Nobody authenticates with static keys in this project. |
 | EC2 instance profile | **No** | Deliberately left to the Compute layer decision (see below). |
 | SNS topic policy | Yes | Lets only this account, CloudWatch alarms and EventBridge publish. |
-| S3 bucket policy | Yes | Denies non-TLS requests; lets CloudTrail, the VPC Flow Logs delivery service and the ALB log delivery service write, scoped to this account (and the trail ARN for CloudTrail). |
+| S3 bucket policy | Yes | Denies non-TLS requests; lets CloudTrail, the VPC Flow Logs delivery service and the ALB log delivery service write, scoped with `aws:SourceAccount`/`aws:SourceArn` (trail ARN for CloudTrail, the logs-service wildcard ARN for flow logs, the load balancer ARN pattern for ALB logs). |
 | CloudTrail → CloudWatch Logs role | **No** | The trail delivers to S3 only, so no role is required. |
 
 **Least privilege for application workloads.** The app only serves HTTP on 8080
@@ -145,7 +150,7 @@ calls). Credentials stay in the operator's environment (`TF_VAR_db_username`,
 | Events | Management events only | Free. Data events (S3 objects, Lambda) are billed per event and unnecessary here |
 | Log file validation | Enabled | Digest files make tampering detectable |
 | Delivery | S3 bucket `secure-aws-logs-<account-id>`, prefix `cloudtrail/` | Durable, cheap, queryable |
-| Encryption | SSE-S3 (`AES256`) | No KMS key cost (~1 USD/month); KMS is a documented future improvement |
+| Encryption | SSE-S3 (`AES256`) | No KMS key cost (~1 USD/month); KMS is a documented future improvement. No S3 Bucket Key is configured because bucket keys only apply to SSE-KMS, not SSE-S3 |
 | Retention | S3 lifecycle expiry after `cloudtrail_log_retention_days` (default 90) | Matches CloudTrail's own 90-day event history; avoids unbounded storage |
 | CloudWatch Logs delivery | **Not enabled** | Ingestion is billed; alerts are done with free EventBridge rules instead |
 | Insights | **Not enabled** | Paid per analysed event |
@@ -157,6 +162,13 @@ this trail ARN.
 `enable_cloudtrail = true` by default: management events and one trail are free.
 Setting it to `false` removes only the trail; the bucket stays, because VPC Flow
 Logs (when approved) also deliver there.
+
+`aws_cloudtrail.main` is created by Terraform, so it cannot see trails that
+already exist in the account. If another trail already records the same
+management events (for example one created by the account baseline or by hand),
+the account ends up with two trails: the first is free, the extra one can be
+billed, and both write duplicate objects to S3. This is checked before every
+apply — see §16, item 1.
 
 ---
 
@@ -252,6 +264,17 @@ stack is not running. Thresholds are variables, so the demo can lower them
 temporarily (for example `-var asg_cpu_alarm_threshold=1`) to show a firing
 alarm, then raise them back.
 
+**Email delivery needs manual confirmation.** The SNS email subscription is
+created only when `alarm_email` is set, but AWS sends a *Subscription
+Confirmation* email that someone must open and confirm. Until that happens the
+subscription stays `PendingConfirmation` and no alarm or EventBridge message
+reaches the inbox — the topic, alarms and rules all look healthy in the console
+while notifications are silently dropped. Setting `alarm_email` alone is not
+enough; check CloudWatch → SNS → Subscriptions for `Confirmed` before
+demonstrating email alerts. A subscription that stays unconfirmed for three days
+is deleted by AWS, and re-running `terraform apply` recreates it and sends a new
+confirmation email.
+
 Deliberately **not** created: detailed (1-minute) EC2 monitoring, Performance
 Insights, Enhanced Monitoring, per-instance alarms, SLO/composite alarms.
 
@@ -266,16 +289,34 @@ It is free (first three dashboards) and is the main visual for the demo.
 | Log | Destination | Retention |
 |---|---|---|
 | CloudTrail management events | S3 `secure-aws-logs-<account-id>/cloudtrail/` | `cloudtrail_log_retention_days` (default **90**), non-current versions 30 days |
-| ALB access logs | Same bucket at `alb/AWSLogs/<account-id>/` | Same lifecycle rule |
+| ALB access logs (optional) | Same bucket at `alb/AWSLogs/<account-id>/` | Same lifecycle rule, when `enable_alb_access_logs` is on |
 | VPC Flow Logs (optional, Network layer) | Same bucket at `AWSLogs/<account-id>/` | Same lifecycle rule, when `enable_flow_logs` is approved |
 | CloudWatch Logs | None created | No log group is created by this layer, so no ingestion charge |
 
-**ALB access logs** are enabled on `aws_lb.app` in `compute.tf` (this is the one
-line this branch adds outside its own files, flagged for Moaaz's review). They
-record, for every request: client IP, request line, target, response status,
-backend and processing time. Delivery to S3 is free; the objects share the
-bucket's 90-day lifecycle. Without them the project would have no HTTP-level
-audit trail — CloudTrail only records AWS API calls, not user requests.
+**ALB access logs** are wired in `compute.tf` (owner: Moaaz) as a
+`dynamic "access_logs"` block gated by `var.enable_alb_access_logs`, which is
+declared in `security.tf` and **defaults to `false`**. They record, for every
+request: client IP, request line, target, response status, backend and
+processing time. Delivery to S3 is free; the objects share the bucket's 90-day
+lifecycle. Without them the project has no HTTP-level audit trail — CloudTrail
+only records AWS API calls, not user requests. Turn them on for the demo with
+`terraform apply -var enable_alb_access_logs=true`; the flag only adds the
+`access_logs` argument to the existing ALB, so no resource is created or
+destroyed.
+
+This block is the only change this branch makes outside its own files. It is
+shared with Moaaz for review and **must not be applied before he approves it**;
+the flag keeps the default plan unchanged until then.
+
+**Why the flow-log statements do not name the VPC.** AWS documents
+`aws:SourceArn` for flow-log delivery as the wildcard ARN of the logs service
+(`arn:aws:logs:<region>:<account>:*`), not the VPC ARN: the S3 request is made
+by `delivery.logs.amazonaws.com` and does not carry the flow-log resource ARN.
+Using the VPC ARN would make the condition never match and delivery would fail
+with `AccessDenied`. The VPC is scoped indirectly instead: `aws:SourceAccount`
+fixes the account, the resource path fixes the `AWSLogs/<account-id>/` prefix,
+and the only flow log in the project lives in `network.tf` in this account.
+That is the tightest restriction the delivery mechanism supports.
 
 Bucket settings that back the retention policy: versioning on, abort incomplete
 multipart uploads after 7 days, SSE-S3, public access fully blocked.
@@ -291,7 +332,7 @@ Default configuration (all optional services off):
 | CloudTrail trail, management events | Free (one trail per account) | 0.00 USD |
 | S3 log bucket | ~0.023 USD/GB, a few MB of logs | < 0.01 USD |
 | S3 requests | pennies at demo volume | < 0.01 USD |
-| ALB access logs | Delivery free; S3 storage only | < 0.01 USD |
+| ALB access logs (off by default) | Delivery free; S3 storage only | 0.00 USD off / < 0.01 USD on |
 | 5 CloudWatch alarms | 0.10 USD per alarm-month after 10 free | 0.00–0.50 USD |
 | CloudWatch dashboard | First 3 free | 0.00 USD |
 | SNS email notifications | 1,000 email notifications free/month | 0.00 USD |
@@ -304,6 +345,7 @@ Optional, only with explicit approval:
 |---|---|---|
 | GuardDuty | Trial 30 days, then usage-based (few USD/month at this scale) | set `enable_guardduty=false` |
 | Security Hub | Trial 30 days, then per finding/check | set `enable_security_hub=false` |
+| ALB access logs | S3 storage only (< 0.01 USD/month at demo volume) | set `enable_alb_access_logs=false` (default) |
 | VPC Flow Logs (Network layer) | S3 storage per GB | set `enable_flow_logs=false` |
 | AWS Config | per config item + rule evaluation | not implemented |
 | AWS WAF | ~5 USD/Web ACL + ~1 USD/rule + requests | not implemented |
@@ -324,7 +366,7 @@ there is no separately managed resource outside Terraform.
 | `aws_autoscaling_group.app` | `compute.tf` | ASG CPU alarm dimension, dashboard |
 | `aws_db_instance.main` | `data.tf` | RDS alarm dimensions, dashboard |
 | `aws_vpc.main`, `aws_security_group.*` | `network.tf` | Read-only context; not modified |
-| `aws_s3_bucket.logs` (this layer) | `security.tf` | `compute.tf` sends ALB access logs to it (`access_logs` block) and `depends_on` the bucket policy |
+| `aws_s3_bucket.logs` (this layer) | `security.tf` | `compute.tf` sends ALB access logs to it when `var.enable_alb_access_logs=true` (default `false`) and `depends_on` the bucket policy |
 
 Dependency direction is one way: Network → Compute/Data → Security/Monitoring.
 No resource in this layer is required by the other layers, except the log
@@ -362,16 +404,19 @@ off by default because they are billed per GB.
 2. **Log bucket** — S3 → `secure-aws-logs-<account-id>`: *Block all public
    access* on, default encryption SSE-S3, versioning enabled, lifecycle rule
    expiring objects after 90 days, objects under `cloudtrail/AWSLogs/...`.
-3. **ALB access logs** — open the bucket under `alb/AWSLogs/<account-id>/elasticloadbalancing/`
-   after browsing the ALB: one gzipped file per ALB nodes, with client IP,
-   request line, status code and target. Useful to show *who* called the app,
-   which CloudTrail cannot answer.
+3. **ALB access logs** — first apply with `-var enable_alb_access_logs=true`
+   (the default plan keeps them off), then open the bucket under
+   `alb/AWSLogs/<account-id>/elasticloadbalancing/` after browsing the ALB: one
+   gzipped file per ALB node, with client IP, request line, status code and
+   target. Useful to show *who* called the app, which CloudTrail cannot answer.
 4. **Bucket policy** — Permissions → Bucket policy: show the TLS deny and the
    three service statements (CloudTrail, ALB log delivery, VPC Flow Logs),
-   each scoped to this account.
+   each scoped with `aws:SourceAccount`/`aws:SourceArn`.
 5. **Alarms** — CloudWatch → Alarms: five alarms in *OK*. Lower
    `asg_cpu_alarm_threshold` to 1, apply, confirm the alarm and the email, then
-   restore the default.
+   restore the default. For the email, first confirm the SNS subscription
+   (CloudWatch → SNS → Subscriptions → `Confirmed`); without that click nothing
+   arrives.
 6. **Dashboard** — CloudWatch → Dashboards → `secure-aws-overview`: request
    count, latency, CPU and database widgets with live data after browsing the ALB.
 7. **Root-usage detection** — sign in as root (or use an EventBridge test
@@ -396,6 +441,7 @@ off by default because they are billed per GB.
 | AWS Config | not implemented | Per-item and per-rule charges; governance already covered |
 | AWS WAF | not implemented | ~5 USD/month + rules; ALB ingress already IP-restricted |
 | CloudFront | not implemented (design) | Changes architecture; needs ACM and SG changes |
+| ALB access logs | off (`enable_alb_access_logs=false`) | Free delivery, but S3 writes/storage; enabled only for the demo |
 | CloudTrail data events | off | Billed per event; not needed for the demo |
 | CloudTrail → CloudWatch Logs | off | Ingestion billed; EventBridge covers the alerting need |
 | CloudTrail Insights | off | Paid per analysed event |
@@ -409,6 +455,65 @@ off by default because they are billed per GB.
 
 ---
 
+## 15. Default configuration
+
+Everything the layer can create, and what happens when the variables are left
+alone. This is the configuration used for the plan results in this document.
+
+| Component | Variable | Default | Billing note |
+|---|---|---|---|
+| CloudTrail trail, management events, multi-region | `enable_cloudtrail` | **on** | First trail per account free |
+| S3 log bucket + policy + versioning + lifecycle | always created | **on** | Pennies at demo volume |
+| CloudWatch alarms (5) | `enable_alarms` | **on** | 0.10 USD/alarm-month beyond 10 free |
+| EventBridge detection rules (2) | `enable_detection_rules` | **on** | Free for AWS service events |
+| CloudWatch dashboard | `enable_dashboard` | **on** | First 3 dashboards free |
+| SNS topic | always created | **on** | Free for the demo volume |
+| SNS email subscription | `alarm_email` | `null` (no subscription) | Free; manual confirmation required |
+| GuardDuty | `enable_guardduty` | **off** | Trial, then usage-based |
+| Security Hub | `enable_security_hub` | **off** | Trial, then per finding/check |
+| ALB access logs (`compute.tf`) | `enable_alb_access_logs` | **off** | S3 storage only |
+| VPC Flow Logs (`network.tf`) | `enable_flow_logs` | **off** | S3 storage per GB |
+| Log retention | `cloudtrail_log_retention_days` | **90** | — |
+| Terraform / AWS provider | — | `>= 1.11` / `~> 6.0` | — |
+
+So a plain `terraform plan`/`apply` with no `-var` flags turns on the audit
+trail, the log bucket, five alarms, two detection rules and the dashboard, and
+leaves every paid or semi-paid service (GuardDuty, Security Hub, VPC Flow Logs,
+ALB access logs) off.
+
+---
+
+## 16. Deployment checklist
+
+Run through this before the Team Lead applies the stack.
+
+- [ ] **No duplicate CloudTrail trail.** Check whether another trail in the
+      account already records the same management events:
+      `aws cloudtrail describe-trails --region us-east-1 --include-shadow-trails`
+      and `aws cloudtrail get-trail-status --name <existing-trail>`.
+      If one already does, do not add a second: the first trail is free, an
+      additional trail recording the same events can be billed, and both write
+      duplicate objects. Either set `enable_cloudtrail=false` for this stack or
+      reuse the existing trail and only add the bucket policy it needs.
+- [ ] The S3 bucket name (`<name_prefix>-logs-<account-id>`) is still free and
+      the bucket does not already contain data from another owner.
+- [ ] `TF_VAR_db_username` / `TF_VAR_db_password` are exported for the plan
+      (Data layer requirement); no tfvars, plan or state file is committed.
+- [ ] `terraform fmt -recursive`, `terraform init`, `terraform validate`, then
+      `terraform plan` — review that the resource count matches §Testing
+      performed and that no shared file changed unexpectedly.
+- [ ] If email alerts are part of the demo: `alarm_email` is set **and** the SNS
+      subscription shows `Confirmed` before the demo.
+- [ ] If ALB access logs are part of the demo: `enable_alb_access_logs=true`
+      (Compute change reviewed by Moaaz first).
+- [ ] If VPC Flow Logs are approved: `enable_flow_logs=true` plus
+      `-var "flow_logs_bucket_arn=$(terraform output -raw logs_bucket_arn)"`.
+- [ ] After apply: trail is *Logging*, log-file validation on, bucket private
+      with SSE-S3, five alarms in *OK*, dashboard renders.
+- [ ] `terraform apply` / `destroy` is executed by the Team Lead only.
+
+---
+
 ## Testing performed
 
 ```bash
@@ -418,11 +523,12 @@ terraform validate            # Success! The configuration is valid.
 terraform plan                # 110 to add, 0 to change, 0 to destroy
 ```
 
-Optional path also planned successfully (`-var enable_guardduty=true
--var enable_security_hub=true -var alarm_email=team@example.com`):
-113 to add, 0 to change, 0 to destroy.
+Optional path (`-var enable_guardduty=true -var enable_security_hub=true
+-var alarm_email=team@example.com`): 113 to add, 0 to change, 0 to destroy.
+Enabling `enable_alb_access_logs=true` changes only the ALB's `access_logs`
+argument and adds no resources, so the count stays 110.
 
 No `terraform apply` or `terraform destroy` was run. No credentials, state
 files, plan files or tfvars files are committed.
 
-Terraform `>= 1.10` (used: 1.15.9), AWS provider `~> 6.0` (locked: 6.71.0).
+Terraform `>= 1.11` (used: 1.15.9), AWS provider `~> 6.0` (locked: 6.71.0).
