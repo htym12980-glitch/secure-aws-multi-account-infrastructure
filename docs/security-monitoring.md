@@ -364,17 +364,29 @@ partially destroyed stack. **Do not add `force_destroy = true` without explicit
 Team Lead approval**: it silently deletes the audit trail, including all object
 versions and delete markers.
 
-Safe order for a teardown (Team Lead only, after the demo):
+Safe order for a teardown (Team Lead only, after the demo). Steps 1 and 2 stop
+every writer before anything is deleted, so nothing can deliver a new object
+into the bucket after it has been emptied. Every `apply`/`destroy` below needs
+the same `TF_VAR_db_username` / `TF_VAR_db_password` used for the normal plan.
 
-1. Stop new deliveries. If they were enabled, set
-   `enable_alb_access_logs = false` and `enable_flow_logs = false` first. During
-   `terraform destroy` the trail is removed before the bucket policy, and the
-   policy before the bucket, because of the explicit `depends_on` chain, so the
-   bucket is no longer being written to by CloudTrail when it is emptied.
-2. Empty the bucket **including all versions and delete markers**:
+1. **Disable the optional log sources and apply.** If ALB access logs or VPC
+   Flow Logs were enabled, set them back to `false` and apply, so no new objects
+   are written:
+   ```bash
+   terraform apply -var enable_alb_access_logs=false -var enable_flow_logs=false
+   ```
+2. **Remove the trail and apply.** Set `enable_cloudtrail = false` and apply.
+   This deletes `aws_cloudtrail.main` while keeping the bucket, so CloudTrail
+   stops delivering:
+   ```bash
+   terraform apply -var enable_cloudtrail=false
+   ```
+3. **Empty the bucket including all versions and delete markers:**
    - Console: S3 → bucket → **Empty** → confirm permanent deletion. The console
      removes current objects, non-current versions and delete markers.
-   - CLI (bash, with the AWS CLI configured for the account):
+   - CLI: the block below is **Bash** (Linux, macOS, WSL or Git Bash). It is not
+     PowerShell; on Windows either run it in Git Bash/WSL or use the console
+     action above.
      ```bash
      BUCKET="secure-aws-logs-<account-id>"
 
@@ -397,13 +409,13 @@ Safe order for a teardown (Team Lead only, after the demo):
          --key "$key" --version-id "$version"
      done
      ```
-3. Verify the bucket is empty:
+4. **Verify the bucket is completely empty** (Bash):
    ```bash
    aws s3api list-object-versions --bucket "$BUCKET" --max-items 1
    ```
    The output must contain no `Versions` and no `DeleteMarkers`.
-4. Run `terraform destroy` as usual; the bucket, its policy and the trail are
-   removed with the rest of the stack.
+5. **Run `terraform destroy`** to remove the remaining resources (bucket, its
+   policy and everything else in the stack).
 
 The lifecycle rule (90-day expiration, 30-day non-current expiry) only bounds
 storage growth; it does not make the bucket deletable on demand, so waiting for
