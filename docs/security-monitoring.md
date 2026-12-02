@@ -364,10 +364,11 @@ partially destroyed stack. **Do not add `force_destroy = true` without explicit
 Team Lead approval**: it silently deletes the audit trail, including all object
 versions and delete markers.
 
-Safe order for a teardown (Team Lead only, after the demo). Steps 1 and 2 stop
-every writer before anything is deleted, so nothing can deliver a new object
-into the bucket after it has been emptied. Every `apply`/`destroy` below needs
-the same `TF_VAR_db_username` / `TF_VAR_db_password` used for the normal plan.
+Safe order for a teardown (Team Lead only, after the demo). Steps 1–3 stop every
+writer and drain in-flight deliveries before anything is deleted, so nothing can
+deliver a new object after the bucket has been emptied. Every `apply`/`destroy`
+below needs the same `TF_VAR_db_username` / `TF_VAR_db_password` used for the
+normal plan.
 
 1. **Disable the optional log sources and apply.** If ALB access logs or VPC
    Flow Logs were enabled, set them back to `false` and apply, so no new objects
@@ -375,13 +376,38 @@ the same `TF_VAR_db_username` / `TF_VAR_db_password` used for the normal plan.
    ```bash
    terraform apply -var enable_alb_access_logs=false -var enable_flow_logs=false
    ```
-2. **Remove the trail and apply.** Set `enable_cloudtrail = false` and apply.
-   This deletes `aws_cloudtrail.main` while keeping the bucket, so CloudTrail
-   stops delivering:
+2. **Remove the trail and apply.** This deletes `aws_cloudtrail.main` while
+   keeping the bucket, so CloudTrail stops delivering. All three flags are
+   repeated here so a local tfvars file cannot silently re-enable a log source:
    ```bash
-   terraform apply -var enable_cloudtrail=false
+   terraform apply \
+     -var enable_alb_access_logs=false \
+     -var enable_flow_logs=false \
+     -var enable_cloudtrail=false
    ```
-3. **Empty the bucket including all versions and delete markers:**
+3. **Wait for in-flight deliveries and confirm no writer is left.** CloudTrail
+   batches and delivers roughly every 5 minutes, so allow at least 10 minutes
+   after step 2, then compare the bucket before and after:
+   ```bash
+   BUCKET="secure-aws-logs-<account-id>"
+
+   # Newest object and total object count, right now
+   aws s3 ls "s3://$BUCKET" --recursive | sort | tail -n 1
+   aws s3 ls "s3://$BUCKET" --recursive | wc -l
+   ```
+   Run the same two commands again after the wait: the output must be identical
+   (no new key, no higher count, same newest `LastModified`). Also confirm the
+   writers are gone:
+   - `aws cloudtrail describe-trails --region us-east-1` no longer lists
+     `secure-aws-trail`;
+   - the ALB attribute is off:
+     `aws elbv2 describe-load-balancer-attributes --load-balancer-arn <alb-arn> --query "Attributes[?Key=='access_logs.s3.enabled']"`
+     returns `enabled: false`;
+   - `aws ec2 describe-flow-logs --filter Name=resource-id,Values=<vpc-id>`
+     returns nothing.
+   If the newest `LastModified` or the count grows, a writer is still active:
+   stop it and repeat this step before emptying.
+4. **Empty the bucket including all versions and delete markers:**
    - Console: S3 → bucket → **Empty** → confirm permanent deletion. The console
      removes current objects, non-current versions and delete markers.
    - CLI: the block below is **Bash** (Linux, macOS, WSL or Git Bash). It is not
@@ -409,12 +435,12 @@ the same `TF_VAR_db_username` / `TF_VAR_db_password` used for the normal plan.
          --key "$key" --version-id "$version"
      done
      ```
-4. **Verify the bucket is completely empty** (Bash):
+5. **Verify the bucket is completely empty** (Bash):
    ```bash
    aws s3api list-object-versions --bucket "$BUCKET" --max-items 1
    ```
    The output must contain no `Versions` and no `DeleteMarkers`.
-5. **Run `terraform destroy`** to remove the remaining resources (bucket, its
+6. **Run `terraform destroy`** to remove the remaining resources (bucket, its
    policy and everything else in the stack).
 
 The lifecycle rule (90-day expiration, 30-day non-current expiry) only bounds
