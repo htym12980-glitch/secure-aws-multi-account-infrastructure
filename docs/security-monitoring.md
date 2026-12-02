@@ -350,8 +350,69 @@ Optional, only with explicit approval:
 | AWS Config | per config item + rule evaluation | not implemented |
 | AWS WAF | ~5 USD/Web ACL + ~1 USD/rule + requests | not implemented |
 
-Everything here is destroyed by the normal `terraform destroy` of the stack;
-there is no separately managed resource outside Terraform.
+Everything here is managed by Terraform, but the log bucket needs an extra step
+before `terraform destroy`; see below.
+
+### Teardown of the log bucket
+
+`aws_s3_bucket.logs` is versioned and holds CloudTrail objects (plus ALB access
+logs and VPC Flow Logs when they were enabled). `force_destroy` is **not** set,
+so `terraform destroy` cannot delete the bucket while it still contains objects,
+and deleting only the current objects leaves every non-current version and
+delete marker behind. A plain destroy therefore fails on the bucket, or leaves a
+partially destroyed stack. **Do not add `force_destroy = true` without explicit
+Team Lead approval**: it silently deletes the audit trail, including all object
+versions and delete markers.
+
+Safe order for a teardown (Team Lead only, after the demo):
+
+1. Stop new deliveries. If they were enabled, set
+   `enable_alb_access_logs = false` and `enable_flow_logs = false` first. During
+   `terraform destroy` the trail is removed before the bucket policy, and the
+   policy before the bucket, because of the explicit `depends_on` chain, so the
+   bucket is no longer being written to by CloudTrail when it is emptied.
+2. Empty the bucket **including all versions and delete markers**:
+   - Console: S3 → bucket → **Empty** → confirm permanent deletion. The console
+     removes current objects, non-current versions and delete markers.
+   - CLI (bash, with the AWS CLI configured for the account):
+     ```bash
+     BUCKET="secure-aws-logs-<account-id>"
+
+     # Current objects
+     aws s3 rm "s3://$BUCKET" --recursive
+
+     # Every non-current version
+     aws s3api list-object-versions --bucket "$BUCKET" \
+       --query 'Versions[].[Key,VersionId]' --output text |
+     while read -r key version; do
+       aws s3api delete-object --bucket "$BUCKET" \
+         --key "$key" --version-id "$version"
+     done
+
+     # Every delete marker
+     aws s3api list-object-versions --bucket "$BUCKET" \
+       --query 'DeleteMarkers[].[Key,VersionId]' --output text |
+     while read -r key version; do
+       aws s3api delete-object --bucket "$BUCKET" \
+         --key "$key" --version-id "$version"
+     done
+     ```
+3. Verify the bucket is empty:
+   ```bash
+   aws s3api list-object-versions --bucket "$BUCKET" --max-items 1
+   ```
+   The output must contain no `Versions` and no `DeleteMarkers`.
+4. Run `terraform destroy` as usual; the bucket, its policy and the trail are
+   removed with the rest of the stack.
+
+The lifecycle rule (90-day expiration, 30-day non-current expiry) only bounds
+storage growth; it does not make the bucket deletable on demand, so waiting for
+it is not a teardown procedure.
+
+If the Team Lead later approves `force_destroy = true` on `aws_s3_bucket.logs`,
+Terraform will empty all versions and delete markers automatically at destroy.
+That is faster but removes the audit trail without a separate confirmation,
+which is why it stays off by default.
 
 ---
 
