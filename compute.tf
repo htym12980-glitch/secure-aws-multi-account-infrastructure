@@ -88,9 +88,21 @@ resource "aws_lb" "app" {
   drop_invalid_header_fields = true
   enable_deletion_protection = false
 
+  # Integration with the Security layer (security.tf): every request that reaches
+  # the ALB is logged to the shared audit bucket under alb/. Delivery is free;
+  # only the (small) S3 storage is billed. The bucket policy grants the ELB log
+  # delivery service write access.
+  access_logs {
+    bucket  = aws_s3_bucket.logs.id
+    prefix  = "alb"
+    enabled = true
+  }
+
   tags = {
     Name = "${local.name_prefix}-alb"
   }
+
+  depends_on = [aws_s3_bucket_policy.logs]
 }
 
 # --- Target group -------------------------------------------------------------

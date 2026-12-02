@@ -280,6 +280,33 @@ data "aws_iam_policy_document" "logs" {
       values   = ["bucket-owner-full-control"]
     }
   }
+
+  # ALB access logs (compute.tf). Delivery itself is free; only the S3 storage
+  # is billed, and it shares this bucket's lifecycle rule.
+  statement {
+    sid    = "ElbAccessLogsWrite"
+    effect = "Allow"
+
+    principals {
+      type        = "Service"
+      identifiers = ["logdelivery.elasticloadbalancing.amazonaws.com"]
+    }
+
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.logs.arn}/alb/AWSLogs/${local.account_id}/*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "s3:x-amz-acl"
+      values   = ["bucket-owner-full-control"]
+    }
+  }
 }
 
 resource "aws_s3_bucket_policy" "logs" {
@@ -342,4 +369,29 @@ resource "aws_securityhub_account" "main" {
   count = var.enable_security_hub ? 1 : 0
 
   enable_default_standards = false
+}
+
+# --- Outputs ------------------------------------------------------------------
+# Declared in this file (not outputs.tf, which belongs to the Team Lead) so the
+# layer stays self-contained. Move them to outputs.tf at integration time if the
+# team prefers one outputs file.
+
+output "logs_bucket_arn" {
+  description = "ARN of the shared audit log bucket (CloudTrail, VPC Flow Logs, ALB access logs). Pass it to var.flow_logs_bucket_arn to enable flow logs."
+  value       = aws_s3_bucket.logs.arn
+}
+
+output "logs_bucket_name" {
+  description = "Name of the shared audit log bucket."
+  value       = aws_s3_bucket.logs.id
+}
+
+output "cloudtrail_trail_arn" {
+  description = "ARN of the CloudTrail trail, or null when enable_cloudtrail is false."
+  value       = var.enable_cloudtrail ? aws_cloudtrail.main[0].arn : null
+}
+
+output "alerts_topic_arn" {
+  description = "ARN of the SNS topic that receives alarm and detection-rule notifications."
+  value       = aws_sns_topic.alerts.arn
 }

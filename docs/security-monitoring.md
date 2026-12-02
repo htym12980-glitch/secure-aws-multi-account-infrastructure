@@ -44,6 +44,7 @@ flowchart LR
     alb --> app
     app -->|3306 TLS| db
     ct -->|PutObject| logs
+    alb -->|access logs| logs
     ct --> gd
     gd -.-> sh
     alarms --> sns
@@ -71,7 +72,7 @@ it does not open a new one.
 | IAM users / access keys | **No** | Not needed. Nobody authenticates with static keys in this project. |
 | EC2 instance profile | **No** | Deliberately left to the Compute layer decision (see below). |
 | SNS topic policy | Yes | Lets only this account, CloudWatch alarms and EventBridge publish. |
-| S3 bucket policy | Yes | Denies non-TLS requests; lets CloudTrail and the VPC Flow Logs delivery service write, scoped to this account (and the trail ARN for CloudTrail). |
+| S3 bucket policy | Yes | Denies non-TLS requests; lets CloudTrail, the VPC Flow Logs delivery service and the ALB log delivery service write, scoped to this account (and the trail ARN for CloudTrail). |
 | CloudTrail → CloudWatch Logs role | **No** | The trail delivers to S3 only, so no role is required. |
 
 **Least privilege for application workloads.** The app only serves HTTP on 8080
@@ -265,8 +266,16 @@ It is free (first three dashboards) and is the main visual for the demo.
 | Log | Destination | Retention |
 |---|---|---|
 | CloudTrail management events | S3 `secure-aws-logs-<account-id>/cloudtrail/` | `cloudtrail_log_retention_days` (default **90**), non-current versions 30 days |
+| ALB access logs | Same bucket at `alb/AWSLogs/<account-id>/` | Same lifecycle rule |
 | VPC Flow Logs (optional, Network layer) | Same bucket at `AWSLogs/<account-id>/` | Same lifecycle rule, when `enable_flow_logs` is approved |
 | CloudWatch Logs | None created | No log group is created by this layer, so no ingestion charge |
+
+**ALB access logs** are enabled on `aws_lb.app` in `compute.tf` (this is the one
+line this branch adds outside its own files, flagged for Moaaz's review). They
+record, for every request: client IP, request line, target, response status,
+backend and processing time. Delivery to S3 is free; the objects share the
+bucket's 90-day lifecycle. Without them the project would have no HTTP-level
+audit trail — CloudTrail only records AWS API calls, not user requests.
 
 Bucket settings that back the retention policy: versioning on, abort incomplete
 multipart uploads after 7 days, SSE-S3, public access fully blocked.
@@ -282,6 +291,7 @@ Default configuration (all optional services off):
 | CloudTrail trail, management events | Free (one trail per account) | 0.00 USD |
 | S3 log bucket | ~0.023 USD/GB, a few MB of logs | < 0.01 USD |
 | S3 requests | pennies at demo volume | < 0.01 USD |
+| ALB access logs | Delivery free; S3 storage only | < 0.01 USD |
 | 5 CloudWatch alarms | 0.10 USD per alarm-month after 10 free | 0.00–0.50 USD |
 | CloudWatch dashboard | First 3 free | 0.00 USD |
 | SNS email notifications | 1,000 email notifications free/month | 0.00 USD |
@@ -314,18 +324,33 @@ there is no separately managed resource outside Terraform.
 | `aws_autoscaling_group.app` | `compute.tf` | ASG CPU alarm dimension, dashboard |
 | `aws_db_instance.main` | `data.tf` | RDS alarm dimensions, dashboard |
 | `aws_vpc.main`, `aws_security_group.*` | `network.tf` | Read-only context; not modified |
+| `aws_s3_bucket.logs` (this layer) | `security.tf` | `compute.tf` sends ALB access logs to it (`access_logs` block) and `depends_on` the bucket policy |
 
 Dependency direction is one way: Network → Compute/Data → Security/Monitoring.
 No resource in this layer is required by the other layers, except the log
-bucket for the optional VPC Flow Logs.
+bucket, which the optional VPC Flow Logs, the ALB access logs and any future
+S3 access logging share.
+
+**Outputs published by this layer** (declared in `security.tf` to keep the
+branch self-contained; move them to `outputs.tf` if the team prefers):
+
+- `logs_bucket_arn` / `logs_bucket_name`
+- `cloudtrail_trail_arn`
+- `alerts_topic_arn`
 
 **Integration item for the Team Lead (Samy):** to turn on VPC Flow Logs,
-`network.tf` needs `var.flow_logs_bucket_arn = aws_s3_bucket.logs.arn`. Since
-`variables.tf` belongs to the Lead, the clean wiring is either a default in a
-local tfvars file, or adding an output for the bucket ARN and passing it with
-`-var`. The bucket policy in `security.tf` already allows
-`delivery.logs.amazonaws.com` to write under `AWSLogs/<account-id>/`, so no
-further security change is needed.
+`network.tf` needs `var.flow_logs_bucket_arn`. The value is now available as an
+output, so no shared file has to change:
+
+```bash
+terraform apply -var enable_flow_logs=true \
+  -var "flow_logs_bucket_arn=$(terraform output -raw logs_bucket_arn)"
+```
+
+or put the same two lines in a local (git-ignored) tfvars file. The bucket
+policy already allows `delivery.logs.amazonaws.com` to write under
+`AWSLogs/<account-id>/`, so no further security change is needed. Flow logs stay
+off by default because they are billed per GB.
 
 ---
 
@@ -337,22 +362,27 @@ further security change is needed.
 2. **Log bucket** — S3 → `secure-aws-logs-<account-id>`: *Block all public
    access* on, default encryption SSE-S3, versioning enabled, lifecycle rule
    expiring objects after 90 days, objects under `cloudtrail/AWSLogs/...`.
-3. **Bucket policy** — Permissions → Bucket policy: show the TLS deny and the
-   CloudTrail statement scoped to this account and trail ARN.
-4. **Alarms** — CloudWatch → Alarms: five alarms in *OK*. Lower
+3. **ALB access logs** — open the bucket under `alb/AWSLogs/<account-id>/elasticloadbalancing/`
+   after browsing the ALB: one gzipped file per ALB nodes, with client IP,
+   request line, status code and target. Useful to show *who* called the app,
+   which CloudTrail cannot answer.
+4. **Bucket policy** — Permissions → Bucket policy: show the TLS deny and the
+   three service statements (CloudTrail, ALB log delivery, VPC Flow Logs),
+   each scoped to this account.
+5. **Alarms** — CloudWatch → Alarms: five alarms in *OK*. Lower
    `asg_cpu_alarm_threshold` to 1, apply, confirm the alarm and the email, then
    restore the default.
-5. **Dashboard** — CloudWatch → Dashboards → `secure-aws-overview`: request
+6. **Dashboard** — CloudWatch → Dashboards → `secure-aws-overview`: request
    count, latency, CPU and database widgets with live data after browsing the ALB.
-6. **Root-usage detection** — sign in as root (or use an EventBridge test
+7. **Root-usage detection** — sign in as root (or use an EventBridge test
    event): the SNS topic receives the root sign-in event and the email arrives.
-7. **Trail-tampering detection** — stop the trail in the console; the
+8. **Trail-tampering detection** — stop the trail in the console; the
    `cloudtrail-config-change` rule publishes to SNS. Start it again.
-8. **GuardDuty (if approved)** — enable the variable, apply, generate sample
+9. **GuardDuty (if approved)** — enable the variable, apply, generate sample
    findings, show them in GuardDuty and (optionally) Security Hub, then disable.
-9. **Private database** — RDS → `secure-aws-mysql`: *Publicly accessible: No*,
-   encryption enabled, and the DB SG shows 3306 from the app SG only.
-10. **No SSH** — EC2 → Security groups: the app SG has no port 22 rule; the
+10. **Private database** — RDS → `secure-aws-mysql`: *Publicly accessible: No*,
+    encryption enabled, and the DB SG shows 3306 from the app SG only.
+11. **No SSH** — EC2 → Security groups: the app SG has no port 22 rule; the
     launch template shows IMDSv2 required and no key pair.
 
 ---
